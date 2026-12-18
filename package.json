@@ -1,0 +1,24 @@
+{
+	"name": "omp-venice-e2ee",
+	"version": "0.1.0",
+	"description": "omp plugin: end-to-end encryption for Venice e2ee-* models",
+	"license": "MIT",
+	"type": "module",
+	"omp": {
+		"extensions": ["./src/index.ts"]
+	},
+	"files": ["src", "README.md", "LICENSE"],
+	"scripts": {
+		"check": "bun check --no-script -p tsconfig.json",
+		"test": "bun test"
+	},
+	"dependencies": {
+		"@noble/hashes": "^2.4.0",
+		"@noble/secp256k1": "^3.2.0"
+	},
+	"devDependencies": {
+		"@oh-my-pi/pi-ai": "19.4.7",
+		"@oh-my-pi/pi-coding-agent": "19.4.7",
+		"@types/bun": "^1.4.5"
+	}
+}
