@@ -1,80 +1,70 @@
 # omp-venice-e2ee
 
-An [omp](https://github.com/can1357/oh-my-pi) plugin that end-to-end encrypts conversations with Venice's enclave-hosted `e2ee-*` models.
+An independent [Oh My Pi (omp)](https://github.com/can1357/oh-my-pi) plugin for Venice’s `e2ee-*` models. It encrypts prompts, source files returned by tools, and tool calls on your machine before they reach Venice’s API. Other Venice models keep using the built-in provider.
 
-Without it, omp sends these models plaintext: inference runs in a TEE, but Venice's API in front of the enclave can read every prompt. With it, Venice's API relays ciphertext only. Other Venice models are not affected.
+Selecting an enclave-hosted model alone doesn’t do this: HTTPS ends at Venice’s API. This plugin implements [Venice’s client-side encryption protocol](https://docs.venice.ai/guides/features/tee-e2ee-models#e2ee-models). **Experimental.** Read the [security limits](#what-it-protects-and-what-it-does-not) before sending sensitive data.
 
 ## Install
 
-Requires omp 19.4.7 or later and a Venice API key (`omp login venice` or `VENICE_API_KEY`).
-
 ```sh
-git clone https://github.com/cdrn/omp-venice-e2ee.git && cd omp-venice-e2ee
-bun install --production
-omp plugin link .
+omp plugin install github:cdrn/omp-venice-e2ee
 ```
 
-Or load it for one run without installing: `omp -e /path/to/omp-venice-e2ee --model venice/e2ee-glm-5-3-flash`.
+Use a recent omp (tested with 19.8.2). If you haven’t set `VENICE_API_KEY`, run `omp login venice` and enter a [Venice API key](https://venice.ai/settings/api). Start a **new session** after installing. Check `omp plugin list` for `omp-venice-e2ee` and stop if the extension reports a load error.
 
-Then pick any `venice/e2ee-*` model. There is nothing to configure.
+```sh
+omp --model venice/e2ee-qwen3-6-35b-a3b
+```
 
-## What it does
+Use `omp plugin upgrade omp-venice-e2ee` to update a GitHub install. To remove it, run `omp plugin uninstall omp-venice-e2ee` and restart omp. The built-in provider does not add enclave encryption on its own.
 
-For a model whose id starts with `e2ee-`, the plugin takes over the request ([Venice's protocol](https://docs.venice.ai/guides/features/tee-e2ee-models)):
+For a pinned version, model discovery and troubleshooting, see the [Venice integration guide](https://github.com/cdrn/omp-venice-e2ee/blob/main/guide.md).
 
-1. **Attests the enclave.** It fetches `/tee/attestation` with a fresh nonce and accepts the enclave's key only if Venice reports the attestation verified, the model and nonce match, the TDX quote is not in debug mode, and the quote's report data binds that key and the nonce.
-2. **Moves tools into the conversation.** Native `tools` and structured tool calls travel outside the encryption, so the tool catalog, tool calls and tool results are written into message text, and calls are parsed back out of the model's reply.
-3. **Encrypts every message**, for every role, to the attested key (ECDH on secp256k1 with a fresh client key per request, HKDF-SHA256, AES-256-GCM). Apart from the ciphertext, only the model id and a fixed list of content-free settings (token limits, temperature, reasoning effort and similar) are sent; other request fields and host headers are dropped.
-4. **Decrypts the streamed reply**, including the model's reasoning.
+## Try a read-only coding task
 
-It fails closed. A request is refused, never sent in plaintext, when attestation fails, when it carries images, or when it still carries native tools. A reply fails when any part of it is not ciphertext for that request.
+In an empty directory, create a small file and give the agent only the `read` tool. This makes a billable request using your Venice account.
+
+```sh
+printf '%s\n' 'export const discount = (price, percent) => price * (1 - percent / 100);' 'export const sample = discount(84, 25);' > pricing.js
+omp -p --no-session --tools read --model venice/e2ee-qwen3-6-35b-a3b \
+  'Use read on pricing.js. What does sample evaluate to? Reply with just the number.'
+```
+
+![Replay of a real v0.1.0 run: Qwen calls read on pricing.js and answers 63](https://raw.githubusercontent.com/cdrn/omp-venice-e2ee/main/demo.gif)
+
+The replay shows the prompt, file read and answer from a live v0.1.0 session, with timing condensed. A correct answer tests the agent workflow, not the encryption. The transport tests check what goes over the wire.
+
+## How it works
+
+The plugin checks the **wire model ID**, including aliases. For `e2ee-*` requests it reads the public `/models` catalog and selects a protocol before building the chat request. It caches protocol discovery and verified keys for up to ten minutes. Unknown protocols, failed verification and unsupported content stop the request. A failed sealed turn is never retried with legacy encryption or plaintext by this plugin.
+
+| | Sealed (`near-v4`) | Legacy (`v1`) |
+| --- | --- | --- |
+| Selection | Preferred whenever advertised | Used when the model advertises v1 but not near-v4 |
+| Request | Full OpenAI request encrypted, including native tool definitions, arguments and results | Each message encrypted separately. Tools and results are encoded into message text and parsed locally. |
+| Attestation | NEAR AI SDK verifies the gateway and model evidence, including GPU evidence | Checks Venice’s `verified` flag, nonce, model, TDX quote format, debug bit and key binding |
+| Replies | SDK decrypts sealed events and checks stream completion | Decrypts message text and reasoning; no authenticated sender identity |
+
+A sealed request rejected with `421 e2ee_attestation_stale` gets one fresh attestation and a newly encrypted retry. The [Venice migration guide](https://docs.venice.ai/guides/features/e2ee-migration) describes the wire formats. Protocol availability can change per model.
 
 ## What it protects, and what it does not
 
-It keeps prompts, the system prompt, tool definitions, tool calls, tool results and replies out of Venice's request path and logs: a relay that only observes sees ciphertext.
-
-It does not protect against a relay that actively interferes:
-
-- **Attestation is only partly checked.** The quote's Intel signature chain, TCB level and enclave measurements are not verified locally; Venice's `verified: true` is trusted. A provider that forges the attestation, or runs a genuine enclave with different software, is not detected.
-- **The reply key travels in a header.** The enclave encrypts the reply to a client key sent in the clear. Venice's protocol does not document a binding between that header and the encrypted request, so a relay that swaps it may be able to read replies.
-- **Replies are not authenticated.** Reply chunks are encrypted to the client key by an ephemeral sender, not signed by the attested key. A relay can inject content, including a tool call that omp would run. It can do the same to any unencrypted model; encryption does not remove that.
-
-Other things to know:
-
-- **Metadata is visible to Venice:** your API key, the model, message roles, count and sizes, sampling settings, token usage and timing.
-- **Fallback models undo it.** If you configure omp to fall back from an `e2ee-*` model to another model (`retry.fallbackChains`), a failed turn is replayed there in plaintext. Do not chain encrypted models to unencrypted ones. A session switched to another model sends its history to that model.
-- **Local files are plaintext.** omp's session files and logs are stored unencrypted on your machine as usual, and omp writes the plaintext request to `~/.omp/logs/http-400-requests/` when Venice rejects one.
-- **No prompt caching.** Every request uses a fresh key, so ciphertext never repeats; long sessions cost more.
-- **No images, web search or file uploads** through these models.
-
-## Model status
-
-Tool calling depends on each enclave's serving stack and on the model following a text tool format. Measured 2026-12-07 with omp 19.4.7, four runs each of a fix-the-tests-then-extend task that needs between five and nineteen tool calls:
-
-| Model | Runs completed | Notes |
-| --- | --- | --- |
-| `e2ee-glm-5-3-flash` | 4 of 4 | 13 to 30 s per run |
-| `e2ee-qwen3-6-35b-a3b` | 4 of 4 | 10 to 22 s per run |
-| `e2ee-kimi-k3-1-pro-p` | not measured | its attestation endpoint returned HTTP 502 and 429 throughout |
-| `e2ee-deepseek-v4-1-flash-1017` | 0 of 9 first turns | answers in its native tool format, which the enclave discards; chat without tools works |
-
-Other `e2ee-*` models are encrypted the same way but have not been tested with tools.
-
-GLM occasionally ends a turn after announcing a tool call without writing one (2 of 9 first turns in a separate measurement, 1 of 4 short runs); the session stops there and needs a nudge to continue.
-
-Known tool-format limits: a model that answers in its family's native tool markup gets an empty or unparsed reply. A tool argument cannot contain the literal text `</parameter>`. A `toolChoice` of `none` is honoured; a named tool narrows what the model is offered but not what it may call back, and `any` and `required` are not enforced.
+- **Trust and verification.** Sealed mode verifies hardware evidence, not the model weights, application code or deployment approval. It may contact Intel and NVIDIA verification services. It does not fetch separate signed inference receipts. Protocol discovery relies on the HTTPS catalog. A model name alone does not guarantee sealed mode.
+- **Legacy v1 trusts Venice.** The plugin doesn’t verify the Intel signature chain, TCB level or measurements locally in v1. A malicious relay could substitute the public reply key, read replies, or inject content including tool calls. Treat tool requests as untrusted. The v1 transport uses ephemeral secp256k1 keys, HKDF-SHA256 and AES-256-GCM.
+- **Metadata stays visible.** Venice sees your API key, model, sizes and timing. Usage may be visible. In v1, roles, message counts and sampling controls also travel in the clear.
+- **Fallbacks can reveal history.** Remove unencrypted targets from `retry.fallbackChains`. Switching to an unencrypted model can replay the entire conversation there. This plugin does not control other providers or tools that send data elsewhere.
+- **Local data is not encrypted.** Session files, logs and HTTP error dumps may contain plaintext. Plugins run with your local permissions. Review the source and limit available tools before using private repositories.
+- **Text only.** No images, uploads or Venice web search. Encryption prevents ordinary prompt caching. In v1, tool reliability depends on the model following the text format; named tools narrow what’s offered, not what a model can emit. Required calls are not enforced. A literal `</parameter>` cannot appear inside an argument.
 
 ## Development
 
 ```sh
-bun install
-bun test        # 16 tests: protocol round trip against an independent enclave fake, forged attestations, stream framing, plugin routing
-bun run check   # types
+bun install --frozen-lockfile
+bun test
+bun run check
 ```
 
-`src/e2ee.ts` is the transport (attestation, encryption, stream decryption) and has no omp imports. `src/index.ts` registers the provider override and does the tool conversion with omp's dialect helpers from `@oh-my-pi/pi-ai`. `src/tool-prompt.ts` is the tool instructions given to the model.
-
-The plugin uses omp's extension API (`registerProvider` with a `stream` override) and `@oh-my-pi/pi-ai`'s `dialect` and `providers/openai-completions` exports. It was built and tested against omp 19.4.7.
+To load a checkout for one session, run `omp -e /path/to/omp-venice-e2ee --model venice/e2ee-qwen3-6-35b-a3b` instead of installing it. The tests exercise protocol discovery, attestation checks, wire encryption, streaming failures and tool routing without a Venice API key.
 
 ## Licence
 

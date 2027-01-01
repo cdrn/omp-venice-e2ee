@@ -1,15 +1,16 @@
-import type { Api, Context, Model, ToolChoice } from "@oh-my-pi/pi-ai";
+import { createAssistantMessageEventStream, type Api, type Context, type Model, type ToolChoice } from "@oh-my-pi/pi-ai";
 import { encodeInbandToolHistory, wrapInbandToolStream } from "@oh-my-pi/pi-ai/dialect";
 import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { wrapFetchForVeniceE2EE } from "./e2ee";
+import { createProtocolResolver } from "./protocol";
 import { renderToolPrompt } from "./tool-prompt";
 
 /** Venice serves its enclave-hosted, end-to-end encryptable models under this id prefix. */
 const E2EE_MODEL_PREFIX = "e2ee-";
 
 /**
- * In-band tool format for encrypted models. Native `tools` and structured tool
+ * In-band tool format for legacy v1 models. Native `tools` and structured tool
  * calls travel outside the encryption, so the tool catalog, calls and results
  * are written into the (encrypted) message text instead, and calls are parsed
  * back out of the reply with omp's generic XML scanner. A model family's own
@@ -50,6 +51,7 @@ function toolChoiceOf(options: object | undefined): ToolChoice | undefined {
  * every other Venice model goes to omp's own transport unchanged.
  */
 export default function veniceE2EE(pi: ExtensionAPI): void {
+	const resolveProtocol = createProtocolResolver();
 	pi.registerProvider("venice", {
 		stream(model, context, options) {
 			if (!isChatCompletionsModel(model)) {
@@ -59,32 +61,60 @@ export default function veniceE2EE(pi: ExtensionAPI): void {
 			const wireId = model.requestModelId ?? model.id;
 			if (!wireId.startsWith(E2EE_MODEL_PREFIX)) return streamOpenAICompletions(model, context, options);
 
-			const encrypted = {
-				...options,
-				toolChoice: undefined,
-				fetch: wrapFetchForVeniceE2EE(options?.fetch ?? fetch),
+			// omp expects a synchronous stream, but protocol discovery decides whether
+			// native tools can be used before the request is built.
+			const output = createAssistantMessageEventStream();
+			const base = options?.fetch ?? fetch;
+			const abort = () => output.fail(options?.signal?.reason);
+			const run = async () => {
+				options?.signal?.throwIfAborted();
+				const sealed = await resolveProtocol(base, model.baseUrl, wireId);
+				options?.signal?.throwIfAborted();
+				options?.signal?.removeEventListener("abort", abort);
+				const reply = sealed
+					? streamOpenAICompletions(model, context, { ...options, fetch: sealed })
+					: streamV1(model, context, options);
+				for await (const event of reply) output.push(event);
+				output.end();
 			};
-			const tools = context.tools ?? [];
-			// Earlier native tool calls and results in the history become message text too.
-			const messages = encodeInbandToolHistory(context.messages, TOOL_DIALECT, tools);
-			const offered = offeredTools(tools, toolChoiceOf(options));
-			if (offered.length === 0) {
-				return streamOpenAICompletions(model, { ...context, messages, tools: undefined }, encrypted);
-			}
-
-			const inband: Context = {
-				...context,
-				systemPrompt: [...(context.systemPrompt ?? []), renderToolPrompt(offered)],
-				messages,
-				tools: undefined,
-			};
-			// A model that starts writing its own tool results is cut off there.
-			const fabrication = new AbortController();
-			const signal = options?.signal
-				? AbortSignal.any([options.signal, fabrication.signal])
-				: fabrication.signal;
-			const reply = streamOpenAICompletions(model, inband, { ...encrypted, signal });
-			return wrapInbandToolStream(reply, offered, TOOL_DIALECT, () => fabrication.abort());
+			options?.signal?.addEventListener("abort", abort, { once: true });
+			run().catch(error => {
+				options?.signal?.removeEventListener("abort", abort);
+				output.fail(error);
+			});
+			return output;
 		},
 	});
+}
+
+function streamV1(
+	model: Model<"openai-completions">,
+	context: Context,
+	options: Parameters<typeof streamOpenAICompletions>[2],
+) {
+	const encrypted = {
+		...options,
+		toolChoice: undefined,
+		fetch: wrapFetchForVeniceE2EE(options?.fetch ?? fetch),
+	};
+	const tools = context.tools ?? [];
+	const messages = encodeInbandToolHistory(context.messages, TOOL_DIALECT, tools);
+	const offered = offeredTools(tools, toolChoiceOf(options));
+	if (offered.length === 0) {
+		return streamOpenAICompletions(model, { ...context, messages, tools: undefined }, encrypted);
+	}
+
+	const inband: Context = {
+		...context,
+		systemPrompt: [...(context.systemPrompt ?? []), renderToolPrompt(offered)],
+		messages,
+		tools: undefined,
+	};
+	// A model that starts writing its own tool results is cut off there.
+	const fabrication = new AbortController();
+	const signal = options?.signal
+		? AbortSignal.any([options.signal, fabrication.signal])
+		: fabrication.signal;
+	const reply = streamOpenAICompletions(model, inband, { ...encrypted, signal });
+	return wrapInbandToolStream(reply, offered, TOOL_DIALECT, () => fabrication.abort());
 }

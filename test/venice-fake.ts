@@ -81,6 +81,11 @@ export function veniceApi(
 	const state = { chats: [] as ChatCall[], attestations: 0 };
 	const fetch: FetchImpl = async (input, init) => {
 		const url = new URL(String(input));
+		if (url.pathname.endsWith("/models")) {
+			return Response.json({ data: [
+				{ id: "e2ee-glm-5-3-flash", model_spec: { capabilities: { e2eeProtocols: ["v1"] } } },
+			] });
+		}
 		if (url.pathname.endsWith("/tee/attestation")) {
 			state.attestations++;
 			const model = url.searchParams.get("model") ?? "";

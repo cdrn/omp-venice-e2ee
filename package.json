@@ -1,7 +1,11 @@
 {
 	"name": "omp-venice-e2ee",
-	"version": "0.1.0",
-	"description": "omp plugin: end-to-end encryption for Venice e2ee-* models",
+	"version": "0.2.0",
+	"description": "End-to-end encrypted chat and tool calls for Venice e2ee-* models in oh-my-pi (omp)",
+	"keywords": ["oh-my-pi", "omp", "omp-plugin", "venice-ai", "end-to-end-encryption", "tee", "coding-agent"],
+	"repository": { "type": "git", "url": "git+https://github.com/cdrn/omp-venice-e2ee.git" },
+	"homepage": "https://github.com/cdrn/omp-venice-e2ee#readme",
+	"bugs": { "url": "https://github.com/cdrn/omp-venice-e2ee/issues" },
 	"license": "MIT",
 	"type": "module",
 	"omp": {
@@ -13,10 +17,13 @@
 		"test": "bun test"
 	},
 	"dependencies": {
+		"@nearai/inference-sdk": "0.4.0",
 		"@noble/hashes": "^2.4.0",
 		"@noble/secp256k1": "^3.2.0"
 	},
 	"devDependencies": {
+		"@noble/ciphers": "1.3.0",
+		"@noble/curves": "1.2.0",
 		"@oh-my-pi/pi-ai": "19.4.7",
 		"@oh-my-pi/pi-coding-agent": "19.4.7",
 		"@types/bun": "^1.4.5"

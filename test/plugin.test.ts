@@ -157,6 +157,67 @@ describe("venice-e2ee plugin", () => {
 		expect(await systemSent(1)).not.toContain('"name":"write"');
 	});
 
+	it("prefers the sealed protocol for the wire alias and never downgrades after failed attestation", async () => {
+		const model = { ...getBundledModel("venice", "llama-3.3-70b"), requestModelId: "e2ee-example" };
+		const calls: string[] = [];
+		const stream = registeredStream();
+		const base = async (input: string | URL | Request, init?: RequestInit) => {
+			const url = new URL(String(input));
+			calls.push(url.pathname);
+			expect(init?.body).toBeUndefined();
+			expect(new Headers(init?.headers).has("authorization")).toBe(false);
+			if (url.pathname.endsWith("/models")) {
+				return Response.json({ data: [
+					{ id: "e2ee-example", model_spec: { capabilities: { e2eeProtocols: ["v1", "near-v4"] } } },
+				] });
+			}
+			return Response.json({ verified: false }, { status: 502 });
+		};
+		const result = await stream(model, context(), { apiKey: "test-key", fetch: base, maxHttpAttempts: 1 }).result();
+		expect(result.stopReason).toBe("error");
+		expect(calls).toEqual(["/api/v1/models", "/api/v1/tee/attestation/near/4"]);
+	});
+
+	it("refuses an unknown protocol and shares one public discovery request across concurrent turns", async () => {
+		const stream = registeredStream();
+		const model = getBundledModel("venice", "e2ee-glm-5-3-flash");
+		const calls: string[] = [];
+		const base = async (input: string | URL | Request) => {
+			calls.push(String(input));
+			return Response.json({ data: [
+				{ id: model.id, model_spec: { capabilities: { e2eeProtocols: ["unknown"] } } },
+			] });
+		};
+		const turns = [1, 2].map(() => stream(model, context(), { apiKey: "test-key", fetch: base }).result());
+		for (const turn of turns) await expect(turn).rejects.toThrow("no supported E2EE protocol");
+		expect(calls).toEqual(["https://api.venice.ai/api/v1/models"]);
+	});
+
+	it("does not let a cancelled turn abort a shared lookup or send a late chat", async () => {
+		const stream = registeredStream();
+		const model = getBundledModel("venice", "e2ee-glm-5-3-flash");
+		const enclave = new Enclave();
+		const api = veniceApi(enclave, {
+			reply: async call => {
+				const content = await enclave.seal("ok", call.headers.get("x-venice-tee-client-pub-key")!);
+				return sse([{ choices: [{ delta: { content }, finish_reason: "stop" }] }]);
+			},
+		});
+		const gate = Promise.withResolvers<void>();
+		const base = async (input: string | URL | Request, init?: RequestInit) => {
+			await gate.promise;
+			return api.fetch(input, init);
+		};
+		const ctrl = new AbortController();
+		const first = stream(model, context(), { apiKey: "test-key", fetch: base, signal: ctrl.signal });
+		const second = stream(model, context(), { apiKey: "test-key", fetch: base });
+		ctrl.abort(new Error("cancelled"));
+		await expect(first.result()).rejects.toThrow("cancelled");
+		gate.resolve();
+		expect((await second.result()).stopReason).toBe("stop");
+		expect(api.chats).toHaveLength(1);
+	});
+
 	it("leaves other Venice models on omp's own transport, with native tools and no encryption", async () => {
 		const api = veniceApi(new Enclave());
 		const stream = registeredStream();
